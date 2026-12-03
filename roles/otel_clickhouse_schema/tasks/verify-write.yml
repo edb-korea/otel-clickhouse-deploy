@@ -1,0 +1,59 @@
+---
+# End-to-end write check: the writer account inserts one gauge row with a
+# unique marker (through the Distributed table when sharded, which also proves
+# that the forwarding to the other shards works), then the row must be on every
+# replica of its shard. The row is deleted afterwards.
+
+- name: Prepare the write check
+  ansible.builtin.set_fact:
+    _otel_marker: "ansible-verify-{{ lookup('ansible.builtin.pipe', 'date +%s%N') }}"
+    _otel_storage_table: "{{ otel_ch_metrics_tables.gauge ~ (otel_ch_local_suffix if _ch_sharded else '') }}"
+    _otel_replicas_per_shard: "{{ (_ch_instances | int) // (_ch_shards | int) }}"
+
+- name: Insert a test row as the writer account
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_changed: false
+    _q_user: "{{ otel_ch_writer_user }}"
+    _q_password: "{{ otel_ch_writer_password }}"
+    _q_sql: >-
+      INSERT INTO `{{ otel_ch_database }}`.`{{ otel_ch_metrics_tables.gauge }}`
+      (ServiceName, MetricName, TimeUnix, Value)
+      SETTINGS distributed_foreground_insert = 1
+      VALUES ('{{ _otel_marker }}', 'ansible.verify', now(), 1)
+
+- name: Wait for the replication of the test row
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_changed: false
+    _q_sql: >-
+      SYSTEM SYNC REPLICA ON CLUSTER '{{ clickhouse_cluster_name }}'
+      `{{ otel_ch_database }}`.`{{ _otel_storage_table }}`
+
+- name: Count the copies of the test row
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: >-
+      SELECT count() AS rows
+      FROM clusterAllReplicas('{{ clickhouse_cluster_name }}', `{{ otel_ch_database }}`, `{{ _otel_storage_table }}`)
+      WHERE ServiceName = '{{ _otel_marker }}'
+      FORMAT JSON
+
+- name: Check that the row is on every replica of its shard
+  ansible.builtin.assert:
+    that: (_q.json.data[0].rows | int) == (_otel_replicas_per_shard | int)
+    fail_msg: >-
+      The test row was found {{ _q.json.data[0].rows }} time(s) on the cluster,
+      expected {{ _otel_replicas_per_shard }} (one per replica of its shard)
+    success_msg: >-
+      The writer account can insert; the row is on all {{ _otel_replicas_per_shard }}
+      replicas of its shard
+
+- name: Delete the test row
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_changed: false
+    _q_sql: >-
+      DELETE FROM `{{ otel_ch_database }}`.`{{ _otel_storage_table }}`
+      ON CLUSTER '{{ clickhouse_cluster_name }}'
+      WHERE ServiceName = '{{ _otel_marker }}'

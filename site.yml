@@ -1,0 +1,30 @@
+---
+# OpenTelemetry Collector (otelcol-contrib) -> ClickHouse, without a load balancer.
+#
+#   ansible-playbook -i inventories/<env>/hosts.yml site.yml
+#
+#   --tags schema      only the ClickHouse database / tables / user
+#   --tags collector   only the collectors
+#   --limit <host>     only some collectors (the schema play runs on localhost)
+#
+# Plays:
+#   1. ClickHouse schema (runs on the Ansible controller, talks to the HTTP port
+#      of the first reachable node in `clickhouse_nodes`). ON CLUSTER spreads
+#      every statement to all shards / replicas.
+#   2. Install and configure otelcol-contrib on every host of `otel_collectors`,
+#      then check that the host's metrics arrived in ClickHouse.
+
+- name: Create the OpenTelemetry schema in ClickHouse
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [schema]
+  roles:
+    - role: otel_clickhouse_schema
+
+- name: Deploy the OpenTelemetry Collector
+  hosts: otel_collectors
+  become: true
+  tags: [collector]
+  roles:
+    - role: otel_collector

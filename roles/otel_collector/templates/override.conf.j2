@@ -1,0 +1,7 @@
+# {{ ansible_managed }}
+[Service]
+EnvironmentFile={{ otelcol_config_dir }}/clickhouse.env
+{% set groups_ = ((['systemd-journal'] if otel_journald_enabled | bool else []) + otel_collector_extra_groups) | unique %}
+{% if groups_ | length > 0 %}
+SupplementaryGroups={{ groups_ | join(' ') }}
+{% endif %}

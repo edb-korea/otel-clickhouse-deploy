@@ -1,0 +1,65 @@
+---
+# Collector account: INSERT on the otel database, plus SHOW COLUMNS because the
+# logs exporter runs DESC TABLE at start-up to detect optional columns.
+# With Distributed tables the forwarded inserts run as the same user on the
+# other shards (cluster <secret>), so the account must exist on every instance:
+# ON CLUSTER takes care of that.
+
+- name: Read the writer account and its privileges on every instance
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: >-
+      SELECT
+        (SELECT count() FROM clusterAllReplicas('{{ clickhouse_cluster_name }}', system.users)
+         WHERE name = '{{ otel_ch_writer_user }}') AS users,
+        (SELECT count() FROM clusterAllReplicas('{{ clickhouse_cluster_name }}', system.grants)
+         WHERE user_name = '{{ otel_ch_writer_user }}' AND database = '{{ otel_ch_database }}'
+           AND table IS NULL AND access_type IN ('INSERT', 'SHOW COLUMNS')) AS grants
+      FORMAT JSON
+
+- name: Remember the writer account state
+  ansible.builtin.set_fact:
+    _otel_writer_users: "{{ _q.json.data[0].users | int }}"
+    _otel_writer_grants: "{{ _q.json.data[0].grants | int }}"
+
+- name: Check the writer password
+  ansible.builtin.uri:
+    url: "{{ clickhouse_http_scheme }}://{{ _ch_node.host }}:{{ _ch_node.http_port }}/?query=SELECT%201"
+    url_username: "{{ otel_ch_writer_user }}"
+    url_password: "{{ otel_ch_writer_password }}"
+    force_basic_auth: true
+    validate_certs: "{{ clickhouse_http_validate_certs }}"
+    status_code: [200, 401, 403, 516]
+  register: _otel_writer_login
+  when: (_otel_writer_users | int) == (_ch_instances | int)
+
+# The password is sent as its SHA-256 (sha256_hash): no quoting issue with any
+# character, and the clear text never leaves the controller
+- name: Create the writer account and set its password
+  when: >-
+    (_otel_writer_users | int) < (_ch_instances | int)
+    or (_otel_writer_login.status | default(0)) != 200
+  block:
+    - name: Create the writer account
+      ansible.builtin.include_tasks: query.yml
+      vars:
+        _q_no_log: true
+        _q_sql: >-
+          CREATE USER IF NOT EXISTS `{{ otel_ch_writer_user }}` ON CLUSTER '{{ clickhouse_cluster_name }}'
+          IDENTIFIED WITH sha256_hash BY '{{ otel_ch_writer_password | hash('sha256') }}'
+
+    - name: Set the password of the writer account
+      ansible.builtin.include_tasks: query.yml
+      vars:
+        _q_no_log: true
+        _q_sql: >-
+          ALTER USER `{{ otel_ch_writer_user }}` ON CLUSTER '{{ clickhouse_cluster_name }}'
+          IDENTIFIED WITH sha256_hash BY '{{ otel_ch_writer_password | hash('sha256') }}'
+
+- name: Grant the writer privileges
+  ansible.builtin.include_tasks: query.yml
+  when: (_otel_writer_grants | int) < 2 * (_ch_instances | int)
+  vars:
+    _q_sql: >-
+      GRANT ON CLUSTER '{{ clickhouse_cluster_name }}' INSERT, SHOW COLUMNS
+      ON `{{ otel_ch_database }}`.* TO `{{ otel_ch_writer_user }}`

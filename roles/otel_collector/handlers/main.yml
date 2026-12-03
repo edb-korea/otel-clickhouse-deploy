@@ -1,0 +1,11 @@
+---
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart otelcol-contrib
+  ansible.builtin.systemd:
+    name: "{{ otelcol_service }}"
+    state: restarted
+    daemon_reload: true

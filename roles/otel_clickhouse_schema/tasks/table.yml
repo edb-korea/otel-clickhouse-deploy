@@ -1,0 +1,30 @@
+---
+# Create one OpenTelemetry table (_t: template, name, ttl_column) on the cluster.
+#   replicated: <name> ReplicatedMergeTree
+#   sharded:    <name><suffix> ReplicatedMergeTree + <name> Distributed over it
+
+- name: "Create the storage table {{ _t.name ~ (otel_ch_local_suffix if _ch_sharded else '') }}"
+  ansible.builtin.include_tasks: query.yml
+  when: (_t.name ~ (otel_ch_local_suffix if _ch_sharded else '')) not in _otel_complete
+  vars:
+    _q_sql: "{{ lookup('ansible.builtin.template', _t.template, template_vars=_tv) }}"
+    _tv:
+      table: "`{{ otel_ch_database }}`.`{{ _t.name ~ (otel_ch_local_suffix if _ch_sharded else '') }}`"
+      on_cluster: "ON CLUSTER '{{ clickhouse_cluster_name }}'"
+      engine: "ReplicatedMergeTree('{{ otel_ch_replication_path }}', '{{ otel_ch_replica_name }}')"
+      ttl: >-
+        {{ ('TTL toDateTime(' ~ _t.ttl_column ~ ') + toIntervalDay(' ~ otel_ch_ttl_days ~ ')')
+           if (otel_ch_ttl_days | int) > 0 else '' }}
+
+- name: "Create the Distributed table {{ _t.name }}"
+  ansible.builtin.include_tasks: query.yml
+  when:
+    - _ch_sharded | bool
+    - _t.name not in _otel_complete
+  vars:
+    _q_sql: >-
+      CREATE TABLE IF NOT EXISTS `{{ otel_ch_database }}`.`{{ _t.name }}`
+      ON CLUSTER '{{ clickhouse_cluster_name }}'
+      AS `{{ otel_ch_database }}`.`{{ _t.name }}{{ otel_ch_local_suffix }}`
+      ENGINE = Distributed('{{ clickhouse_cluster_name }}', '{{ otel_ch_database }}',
+                           '{{ _t.name }}{{ otel_ch_local_suffix }}', {{ otel_ch_sharding_key }})

@@ -1,0 +1,33 @@
+---
+# Remove otelcol-contrib from the collector hosts.
+#
+#   ansible-playbook -i inventories/<env>/hosts.yml uninstall.yml
+#
+# The ClickHouse data is kept. To drop the otel database and the writer user
+# on the whole cluster as well (irreversible):
+#
+#   ansible-playbook -i inventories/<env>/hosts.yml uninstall.yml -e otel_drop_schema=true
+#
+# --tags collector / --tags schema: only one of the two parts
+
+- name: Remove the OpenTelemetry Collector
+  hosts: otel_collectors
+  become: true
+  tags: [collector]
+  tasks:
+    - name: Remove the collector
+      ansible.builtin.include_role:
+        name: otel_collector
+        tasks_from: uninstall.yml
+
+- name: Drop the OpenTelemetry schema
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [schema]
+  tasks:
+    - name: Drop the database and the writer user
+      ansible.builtin.include_role:
+        name: otel_clickhouse_schema
+        tasks_from: drop.yml
+      when: otel_drop_schema | default(false) | bool

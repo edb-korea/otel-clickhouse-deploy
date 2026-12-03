@@ -1,0 +1,40 @@
+---
+
+- name: Write the ClickHouse password file
+  ansible.builtin.copy:
+    dest: "{{ otelcol_config_dir }}/clickhouse.env"
+    content: |
+      # Managed by Ansible (otel_collector role), read by systemd
+      CLICKHOUSE_PASSWORD={{ otel_ch_writer_password }}
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart otelcol-contrib
+
+- name: Create the systemd drop-in directory
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ otelcol_service }}.service.d"
+    state: directory
+    mode: "0755"
+
+# EnvironmentFile is read by systemd (as root), so the password file stays 0600
+# root; SupplementaryGroups gives the service user access to the journal
+- name: Install the systemd drop-in
+  ansible.builtin.template:
+    src: override.conf.j2
+    dest: "/etc/systemd/system/{{ otelcol_service }}.service.d/10-clickhouse.conf"
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart otelcol-contrib
+
+- name: Write the collector configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ otelcol_config_dir }}/config.yaml"
+    owner: root
+    group: otelcol-contrib
+    mode: "0640"
+    validate: "{{ otelcol_binary }} validate --config=%s"
+  notify: Restart otelcol-contrib

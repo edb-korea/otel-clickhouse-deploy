@@ -1,0 +1,44 @@
+---
+
+- name: Check the variables and the host
+  ansible.builtin.assert:
+    that:
+      - clickhouse_nodes is defined and clickhouse_nodes | length > 0
+      - otel_ch_writer_password is defined and otel_ch_writer_password | length > 0
+      - ansible_facts.os_family == 'RedHat'
+      - ansible_facts.service_mgr == 'systemd'
+      - ansible_facts.architecture in otelcol_arch_map
+    fail_msg: >-
+      Define clickhouse_nodes and otel_ch_writer_password; the host must be a
+      RHEL-family system with systemd on {{ otelcol_arch_map.keys() | list }}
+      (found {{ ansible_facts.distribution }} / {{ ansible_facts.service_mgr }} /
+      {{ ansible_facts.architecture }})
+    quiet: true
+
+- name: Check that the ClickHouse nodes are reachable from the host
+  ansible.builtin.include_tasks: connectivity.yml
+  when: otel_ch_check_connectivity | bool
+
+- name: Install otelcol-contrib
+  ansible.builtin.include_tasks: install.yml
+
+- name: Configure the journal
+  ansible.builtin.include_tasks: journald.yml
+  when: otel_journald_enabled | bool
+
+- name: Configure otelcol-contrib
+  ansible.builtin.include_tasks: configure.yml
+
+- name: Start otelcol-contrib
+  ansible.builtin.systemd:
+    name: "{{ otelcol_service }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply configuration changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Check the collector
+  ansible.builtin.include_tasks: verify.yml
+  when: otel_collector_verify | bool

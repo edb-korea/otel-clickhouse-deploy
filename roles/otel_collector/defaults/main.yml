@@ -1,0 +1,148 @@
+---
+
+# Required (no defaults): clickhouse_nodes, otel_ch_writer_password
+# (see inventories/example/group_vars/all.yml)
+
+# ---------------------------------------------------------------------------
+# Package
+# ---------------------------------------------------------------------------
+otelcol_version: "0.166.0"
+otelcol_download_base_url: "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download"
+# The RPM and its .sha256 are downloaded once on the controller, checked, and
+# copied to the hosts (the hosts need no Internet access). For an offline
+# controller, put otelcol-contrib_<version>_linux_<arch>.rpm in this directory.
+otelcol_cache_dir: "{{ playbook_dir }}/.cache"
+otelcol_verify_checksum: true
+otelcol_arch_map:
+  x86_64: amd64
+  aarch64: arm64
+otelcol_service: "otelcol-contrib"
+otelcol_binary: "/usr/bin/otelcol-contrib"
+otelcol_config_dir: "/etc/otelcol-contrib"
+
+# ---------------------------------------------------------------------------
+# ClickHouse target (shared with the schema role)
+# ---------------------------------------------------------------------------
+clickhouse_default_tcp_port: 9000
+otel_ch_database: "otel"
+otel_ch_writer_user: "otel_writer"
+otel_ch_logs_table: "otel_logs"
+otel_ch_metrics_tables:
+  gauge: "otel_metrics_gauge"
+  sum: "otel_metrics_sum"
+  histogram: "otel_metrics_histogram"
+  exponential_histogram: "otel_metrics_exponential_histogram"
+  summary: "otel_metrics_summary"
+
+# Connection options of the DSN. round_robin spreads the connections of the
+# collectors over all clickhouse_nodes; an unreachable node is skipped.
+otel_ch_dsn_params:
+  dial_timeout: "10s"
+  connection_open_strategy: "round_robin"
+otel_ch_compress: "lz4"
+# TLS (secure native port, usually 9440): set otel_ch_tls to true
+otel_ch_tls: false
+otel_ch_tls_insecure_skip_verify: false
+otel_ch_tls_ca_file: ""
+# Check from every collector that at least one ClickHouse node accepts TCP
+# connections (fails the host when none does)
+otel_ch_check_connectivity: true
+
+# Exporter queue / retry. The exporter batches by itself (sending_queue.batch):
+# do not add a `batch` processor.
+otel_exporter_timeout: "10s"
+otel_exporter_async_insert: false
+otel_exporter_queue_size: 1000
+otel_exporter_num_consumers: 4
+otel_exporter_batch_min_size: 5000
+otel_exporter_batch_flush_timeout: "5s"
+otel_exporter_retry_max_elapsed_time: "300s"
+
+# ---------------------------------------------------------------------------
+# Collection
+# ---------------------------------------------------------------------------
+otel_service_name: "host-monitor"
+# extra resource attributes, e.g. { deployment.environment.name: prod }
+otel_resource_attributes: {}
+otel_collection_interval: "30s"
+otel_hostmetrics_scrapers:
+  - cpu
+  - load
+  - memory
+  - disk
+  - filesystem
+  - network
+  - paging
+  - processes
+# Optional metrics (disabled by default in hostmetrics) to enable, per scraper.
+# The utilization gauges (0..1) are easier to query than the cumulative counters.
+otel_hostmetrics_optional_metrics:
+  cpu: [system.cpu.utilization]
+  memory: [system.memory.utilization]
+  filesystem: [system.filesystem.utilization]
+# skip pseudo / container filesystems in the filesystem scraper
+otel_filesystem_exclude_fs_types:
+  - autofs
+  - binfmt_misc
+  - bpf
+  - cgroup2
+  - configfs
+  - debugfs
+  - devpts
+  - devtmpfs
+  - fusectl
+  - hugetlbfs
+  - mqueue
+  - nsfs
+  - overlay
+  - proc
+  - procfs
+  - pstore
+  - rpc_pipefs
+  - securityfs
+  - selinuxfs
+  - squashfs
+  - sysfs
+  - tracefs
+  - tmpfs
+
+# Logs: systemd journal
+otel_journald_enabled: true
+otel_journald_directory: "/var/log/journal"
+# create /var/log/journal so that journald keeps the logs on disk (RHEL keeps
+# them in /run/log/journal otherwise)
+otel_journald_persistent: true
+# only these units (empty = all), e.g. [sshd.service, clickhouse-server.service]
+otel_journald_units: []
+# lowest priority to collect: emerg alert crit err warning notice info debug
+otel_journald_priority: "info"
+# Parse the journal entry: MESSAGE -> Body, PRIORITY -> SeverityText /
+# SeverityNumber, the fields below -> LogAttributes (the other fields are dropped).
+# false keeps the whole entry as a JSON map in Body.
+otel_journald_parse: true
+otel_journald_attributes:
+  _SYSTEMD_UNIT: systemd.unit
+  SYSLOG_IDENTIFIER: syslog.identifier
+  _PID: process.pid
+  _COMM: process.command
+  _HOSTNAME: journald.hostname
+
+# Logs: extra files (filelog receiver). The collector runs as the
+# otelcol-contrib user: the files must be readable by it, see
+# otel_collector_extra_groups.
+otel_filelog_include: []
+otel_filelog_exclude: []
+otel_collector_extra_groups: []
+
+# Memory limiter
+otel_memory_limit_mib: 512
+otel_memory_spike_limit_mib: 128
+
+# Collector self-telemetry: Prometheus endpoint on localhost
+otel_telemetry_metrics_port: 8888
+
+# After the start, wait until the host's metrics are in ClickHouse (queried
+# from the controller with the admin account through the HTTP port)
+otel_collector_verify: true
+otel_collector_verify_retries: 12
+otel_collector_verify_delay: 10

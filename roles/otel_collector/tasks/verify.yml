@@ -1,0 +1,50 @@
+---
+
+- name: Check that the service is running
+  ansible.builtin.systemd:
+    name: "{{ otelcol_service }}"
+  register: _otelcol_status
+  failed_when: _otelcol_status.status.ActiveState != 'active'
+
+- name: Check the collector log for exporter errors
+  ansible.builtin.command:
+    argv: [journalctl, -u, "{{ otelcol_service }}", --since, "-2min", --no-pager, -o, cat, -p, err]
+  register: _otelcol_errors
+  changed_when: false
+
+- name: Show the collector errors
+  ansible.builtin.debug:
+    msg: "{{ _otelcol_errors.stdout_lines[-10:] }}"
+  when: _otelcol_errors.stdout | length > 0
+
+# host.name is set by the resourcedetection processor (system detector, os
+# hostname source), i.e. the kernel host name of the collector
+- name: Wait for the host metrics in ClickHouse
+  ansible.builtin.uri:
+    url: "{{ clickhouse_http_scheme | default('http') }}://{{ _ch_http.host }}:{{ _ch_http.http_port | default(clickhouse_default_http_port | default(8123)) }}/"
+    method: POST
+    body: >-
+      SELECT count() AS rows FROM `{{ otel_ch_database }}`.`{{ otel_ch_metrics_tables.gauge }}`
+      WHERE ResourceAttributes['host.name'] = '{{ ansible_facts.nodename }}'
+        AND TimeUnix > now() - INTERVAL 10 MINUTE
+      FORMAT JSON
+    url_username: "{{ clickhouse_admin_user | default('default') }}"
+    url_password: "{{ clickhouse_admin_password }}"
+    force_basic_auth: true
+    validate_certs: "{{ clickhouse_http_validate_certs | default(true) }}"
+    return_content: true
+  register: _otel_rows
+  until: _otel_rows.status == 200 and (_otel_rows.json.data[0].rows | int) > 0
+  retries: "{{ otel_collector_verify_retries }}"
+  delay: "{{ otel_collector_verify_delay }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    # the schema play picked a reachable node; fall back to the first one
+    _ch_http: "{{ hostvars['localhost']['_ch_node'] | default(clickhouse_nodes[0]) }}"
+
+- name: Show the result
+  ansible.builtin.debug:
+    msg: >-
+      {{ _otel_rows.json.data[0].rows }} gauge rows from {{ ansible_facts.nodename }}
+      in the last 10 minutes

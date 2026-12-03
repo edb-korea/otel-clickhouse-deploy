@@ -1,0 +1,50 @@
+---
+
+# Required (no defaults): clickhouse_cluster_name, clickhouse_nodes,
+# clickhouse_admin_password, otel_ch_writer_password. See inventories/example.
+
+clickhouse_default_tcp_port: 9000
+clickhouse_default_http_port: 8123
+# http or https for the DDL connection
+clickhouse_http_scheme: "http"
+clickhouse_http_validate_certs: true
+clickhouse_admin_user: "default"
+
+otel_ch_database: "otel"
+
+# Table layout
+#   auto        sharded when the cluster has more than one shard, else replicated
+#   replicated  ReplicatedMergeTree tables, collectors write to them directly
+#   sharded     <table>_local ReplicatedMergeTree + <table> Distributed on every
+#               instance; collectors write to the Distributed table
+otel_ch_layout: "auto"
+otel_ch_local_suffix: "_local"
+# Distributed sharding key. rand() spreads the rows evenly. To keep the series
+# of one host on one shard use: cityHash64(ResourceAttributes['host.name'])
+otel_ch_sharding_key: "rand()"
+# Keeper path of the replicated tables ({shard}, {database}, {table} are macros)
+otel_ch_replication_path: "/clickhouse/tables/{shard}/{database}/{table}"
+otel_ch_replica_name: "{replica}"
+
+# Retention in days, 0 = keep forever
+otel_ch_ttl_days: 30
+
+# Table names (the collector role uses the same variables)
+otel_ch_logs_table: "otel_logs"
+otel_ch_metrics_tables:
+  gauge: "otel_metrics_gauge"
+  sum: "otel_metrics_sum"
+  histogram: "otel_metrics_histogram"
+  exponential_histogram: "otel_metrics_exponential_histogram"
+  summary: "otel_metrics_summary"
+
+# Collector account
+otel_ch_writer_user: "otel_writer"
+otel_ch_create_writer_user: true
+
+# Seconds to wait for an ON CLUSTER statement on every instance
+otel_ch_ddl_timeout: 300
+
+# Insert a test row through the Distributed / replicated tables with the writer
+# account and check that it is readable from every instance (the row is deleted).
+otel_ch_verify_write: true

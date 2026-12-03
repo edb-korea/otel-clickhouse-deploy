@@ -1,0 +1,33 @@
+---
+
+- name: Probe the native port of the ClickHouse nodes
+  ansible.builtin.wait_for:
+    host: "{{ item.host }}"
+    port: "{{ item.tcp_port | default(clickhouse_default_tcp_port) }}"
+    timeout: 5
+  register: _otel_tcp_probe
+  failed_when: false
+  loop: "{{ clickhouse_nodes }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.tcp_port | default(clickhouse_default_tcp_port) }}"
+
+# wait_for returns `state` only when the port answered
+- name: Summarize the reachable ClickHouse nodes
+  ansible.builtin.set_fact:
+    _otel_unreachable: "{{ _otel_tcp_probe.results | rejectattr('state', 'defined') | map(attribute='item') | list }}"
+
+- name: Fail when no ClickHouse node is reachable
+  ansible.builtin.assert:
+    that: (_otel_unreachable | length) < (clickhouse_nodes | length)
+    fail_msg: >-
+      No ClickHouse node accepts connections from {{ inventory_hostname }}
+      (check the firewall / security groups for the native ports)
+    quiet: true
+
+- name: Warn about unreachable ClickHouse nodes
+  ansible.builtin.debug:
+    msg: >-
+      {{ _otel_unreachable | length }} ClickHouse node(s) not reachable from
+      {{ inventory_hostname }}: {{ _otel_unreachable | map(attribute='host') | list }}.
+      The collector uses the other ones.
+  when: _otel_unreachable | length > 0

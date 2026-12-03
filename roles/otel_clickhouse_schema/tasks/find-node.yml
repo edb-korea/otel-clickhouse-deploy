@@ -1,0 +1,31 @@
+---
+# Sets _ch_node to the first node of clickhouse_nodes that answers on its HTTP
+# port. No load balancer: any instance can run ON CLUSTER DDL.
+
+- name: Probe the ClickHouse nodes
+  ansible.builtin.uri:
+    url: "{{ clickhouse_http_scheme }}://{{ item.host }}:{{ item.http_port | default(clickhouse_default_http_port) }}/ping"
+    validate_certs: "{{ clickhouse_http_validate_certs }}"
+    timeout: 5
+    status_code: 200
+  register: _ch_probe
+  failed_when: false
+  loop: "{{ clickhouse_nodes }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.http_port | default(clickhouse_default_http_port) }}"
+
+- name: Fail when no node answers
+  ansible.builtin.assert:
+    that: _ch_probe.results | selectattr('status', 'defined') | selectattr('status', 'equalto', 200) | list | length > 0
+    fail_msg: >-
+      None of the clickhouse_nodes answers on its HTTP port from the controller:
+      {{ _ch_probe.results | map(attribute='msg', default='') | list }}
+    quiet: true
+
+- name: Use the first node that answers
+  ansible.builtin.set_fact:
+    _ch_node:
+      host: "{{ _first.item.host }}"
+      http_port: "{{ _first.item.http_port | default(clickhouse_default_http_port) }}"
+  vars:
+    _first: "{{ _ch_probe.results | selectattr('status', 'defined') | selectattr('status', 'equalto', 200) | first }}"

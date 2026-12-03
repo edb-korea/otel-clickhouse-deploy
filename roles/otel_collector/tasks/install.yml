@@ -1,0 +1,58 @@
+---
+
+- name: Set the package name
+  ansible.builtin.set_fact:
+    _otelcol_rpm: "otelcol-contrib_{{ otelcol_version }}_linux_{{ otelcol_arch_map[ansible_facts.architecture] }}.rpm"
+
+- name: Check the installed version
+  ansible.builtin.command:
+    argv: [rpm, -q, --qf, "%{VERSION}", otelcol-contrib]
+  register: _otelcol_installed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install the package
+  when: _otelcol_installed.rc != 0 or _otelcol_installed.stdout != otelcol_version
+  block:
+    - name: Create the download cache on the controller
+      ansible.builtin.file:
+        path: "{{ otelcol_cache_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    # One download per architecture, on the controller only
+    - name: Download the package on the controller
+      ansible.builtin.get_url:
+        url: "{{ otelcol_download_base_url }}/v{{ otelcol_version }}/{{ _otelcol_rpm }}"
+        dest: "{{ otelcol_cache_dir }}/{{ _otelcol_rpm }}"
+        checksum: >-
+          {{ ('sha256:' ~ otelcol_download_base_url ~ '/v' ~ otelcol_version ~ '/' ~ _otelcol_rpm ~ '.sha256')
+             if otelcol_verify_checksum | bool else omit }}
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+      throttle: 1
+
+    - name: Copy the package to the host
+      ansible.builtin.copy:
+        src: "{{ otelcol_cache_dir }}/{{ _otelcol_rpm }}"
+        dest: "/tmp/{{ _otelcol_rpm }}"
+        mode: "0644"
+
+    # The release RPMs are not GPG-signed; their SHA-256 was checked above
+    - name: Install otelcol-contrib {{ otelcol_version }}
+      ansible.builtin.dnf:
+        name: "/tmp/{{ _otelcol_rpm }}"
+        state: present
+        disable_gpg_check: true
+        allow_downgrade: true
+      notify: Restart otelcol-contrib
+
+    - name: Remove the copied package
+      ansible.builtin.file:
+        path: "/tmp/{{ _otelcol_rpm }}"
+        state: absent

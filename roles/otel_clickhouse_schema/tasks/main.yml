@@ -1,0 +1,165 @@
+---
+
+- name: Check the variables
+  ansible.builtin.assert:
+    that:
+      - clickhouse_cluster_name is defined and clickhouse_cluster_name | length > 0
+      - clickhouse_nodes is defined and clickhouse_nodes | length > 0
+      - clickhouse_admin_password is defined
+      - otel_ch_writer_password is defined and otel_ch_writer_password | length > 0
+      - otel_ch_layout in ['auto', 'replicated', 'sharded']
+    fail_msg: >-
+      Define clickhouse_cluster_name, clickhouse_nodes, clickhouse_admin_password and
+      otel_ch_writer_password (see inventories/example/group_vars/all.yml);
+      otel_ch_layout must be auto, replicated or sharded
+    quiet: true
+
+- name: Select a reachable ClickHouse node
+  ansible.builtin.include_tasks: find-node.yml
+
+- name: Read the cluster definition
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: >-
+      SELECT count(DISTINCT shard_num) AS shards, count() AS instances,
+             max(replica_num) AS max_replicas
+      FROM system.clusters WHERE cluster = '{{ clickhouse_cluster_name }}'
+      FORMAT JSON
+
+- name: Check that the cluster exists
+  ansible.builtin.assert:
+    that: (_q.json.data[0].instances | int) > 0
+    fail_msg: >-
+      Cluster '{{ clickhouse_cluster_name }}' is not defined on {{ _ch_node.host }}:{{ _ch_node.http_port }}.
+      Check clickhouse_cluster_name (SELECT DISTINCT cluster FROM system.clusters)
+    quiet: true
+
+- name: Choose the table layout
+  ansible.builtin.set_fact:
+    _ch_shards: "{{ _q.json.data[0].shards | int }}"
+    _ch_instances: "{{ _q.json.data[0].instances | int }}"
+    _ch_sharded: >-
+      {{ (otel_ch_layout == 'sharded')
+         or (otel_ch_layout == 'auto' and (_q.json.data[0].shards | int) > 1) }}
+
+- name: Show the layout
+  ansible.builtin.debug:
+    msg: >-
+      Cluster {{ clickhouse_cluster_name }}: {{ _ch_shards }} shard(s), {{ _ch_instances }} instance(s).
+      Layout: {{ 'sharded (<table>' ~ otel_ch_local_suffix ~ ' ReplicatedMergeTree + <table> Distributed)'
+                 if _ch_sharded else 'replicated (ReplicatedMergeTree)' }}
+
+- name: List the tables
+  ansible.builtin.set_fact:
+    _otel_tables:
+      - { template: logs.sql.j2, name: "{{ otel_ch_logs_table }}", ttl_column: Timestamp }
+      - { template: metrics_gauge.sql.j2, name: "{{ otel_ch_metrics_tables.gauge }}", ttl_column: TimeUnix }
+      - { template: metrics_sum.sql.j2, name: "{{ otel_ch_metrics_tables.sum }}", ttl_column: TimeUnix }
+      - { template: metrics_histogram.sql.j2, name: "{{ otel_ch_metrics_tables.histogram }}", ttl_column: TimeUnix }
+      - template: metrics_exponential_histogram.sql.j2
+        name: "{{ otel_ch_metrics_tables.exponential_histogram }}"
+        ttl_column: TimeUnix
+      - { template: metrics_summary.sql.j2, name: "{{ otel_ch_metrics_tables.summary }}", ttl_column: TimeUnix }
+
+# sharded:    <name> must be Distributed, <name>_local ReplicatedMergeTree
+# replicated: <name> must be ReplicatedMergeTree
+- name: Set the expected engine of every table
+  ansible.builtin.set_fact:
+    _otel_expected: >-
+      {%- set e = {} -%}
+      {%- for t in _otel_tables -%}
+      {%-   if _ch_sharded -%}
+      {%-     set _ = e.update({t.name: 'Distributed', t.name ~ otel_ch_local_suffix: 'ReplicatedMergeTree'}) -%}
+      {%-   else -%}
+      {%-     set _ = e.update({t.name: 'ReplicatedMergeTree'}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ e }}
+
+- name: Read the existing tables
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: >-
+      SELECT name, engine, count() AS instances
+      FROM clusterAllReplicas('{{ clickhouse_cluster_name }}', system.tables)
+      WHERE database = '{{ otel_ch_database }}'
+      GROUP BY name, engine
+      FORMAT JSON
+
+# CREATE TABLE IF NOT EXISTS silently keeps a table of the same name, e.g. one
+# created by hand for another layout: the collectors would then write to it.
+- name: Fail on tables of the wrong kind
+  ansible.builtin.assert:
+    that: _otel_conflicts | length == 0
+    fail_msg: >-
+      These tables already exist in {{ otel_ch_database }} with an engine that does not
+      match the {{ 'sharded' if _ch_sharded else 'replicated' }} layout:
+      {{ _otel_conflicts | map('to_json') | join(', ') }}.
+      They were probably created by hand or for another layout. Check that they hold
+      nothing to keep, then drop them, e.g.
+      DROP TABLE {{ otel_ch_database }}.<name> ON CLUSTER '{{ clickhouse_cluster_name }}' SYNC
+      (or set otel_ch_database / the table names to other values).
+    quiet: true
+  vars:
+    _otel_conflicts: >-
+      {%- set found = [] -%}
+      {%- for row in _q.json.data if row.name in _otel_expected and row.engine != _otel_expected[row.name] -%}
+      {%-   set _ = found.append({'table': row.name, 'engine': row.engine, 'expected': _otel_expected[row.name]}) -%}
+      {%- endfor -%}
+      {{ found }}
+
+# Tables already present with the right engine on every instance are skipped,
+# so that a re-run reports no change
+- name: Find the tables that are complete
+  ansible.builtin.set_fact:
+    _otel_complete: >-
+      {{ _q.json.data | selectattr('name', 'in', _otel_expected.keys() | list)
+         | selectattr('instances', 'equalto', _ch_instances | int)
+         | map(attribute='name') | list }}
+
+- name: Create the database
+  ansible.builtin.include_tasks: query.yml
+  when: _otel_complete | length < _otel_expected | length
+  vars:
+    _q_sql: "CREATE DATABASE IF NOT EXISTS `{{ otel_ch_database }}` ON CLUSTER '{{ clickhouse_cluster_name }}'"
+
+- name: Create the tables
+  ansible.builtin.include_tasks: table.yml
+  loop: "{{ _otel_tables }}"
+  loop_control:
+    loop_var: _t
+    label: "{{ _t.name }}"
+
+- name: Create the writer account
+  ansible.builtin.include_tasks: writer.yml
+  when: otel_ch_create_writer_user | bool
+
+- name: Check that every instance has every table
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: >-
+      SELECT hostName() AS host, tcpPort() AS port, count() AS tables
+      FROM clusterAllReplicas('{{ clickhouse_cluster_name }}', system.tables)
+      WHERE database = '{{ otel_ch_database }}'
+      GROUP BY host, port ORDER BY host, port
+      FORMAT JSON
+
+- name: Assert the tables on every instance
+  ansible.builtin.assert:
+    that:
+      - (_q.json.data | length) == (_ch_instances | int)
+      - (_q.json.data | map(attribute='tables') | map('int') | unique | list) == [_otel_expected_tables | int]
+    fail_msg: >-
+      Expected {{ _otel_expected_tables }} tables in {{ otel_ch_database }} on
+      {{ _ch_instances }} instances, found: {{ _q.json.data }}
+    success_msg: >-
+      {{ _otel_expected_tables }} tables in {{ otel_ch_database }} on all
+      {{ _ch_instances }} instances
+  vars:
+    _otel_expected_tables: "{{ 12 if _ch_sharded else 6 }}"
+
+- name: Check a write through the writer account
+  ansible.builtin.include_tasks: verify-write.yml
+  when:
+    - otel_ch_verify_write | bool
+    - otel_ch_create_writer_user | bool

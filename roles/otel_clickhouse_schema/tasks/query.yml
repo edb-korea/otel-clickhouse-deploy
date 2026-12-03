@@ -1,0 +1,25 @@
+---
+# Run one statement on _ch_node through the HTTP interface.
+#   _q_sql       statement
+#   _q_user      account (default: clickhouse_admin_user)
+#   _q_password  password (default: clickhouse_admin_password)
+#   _q_no_log    hide the statement (it contains a password)
+#   _q_changed   override the changed status (default: true for DDL / DML)
+# Result in _q (_q.json when the statement ends with FORMAT JSON).
+
+- name: "Run: {{ (_q_no_log | default(false)) | ternary('(hidden)', _q_sql | truncate(100)) }}"
+  ansible.builtin.uri:
+    url: >-
+      {{ clickhouse_http_scheme }}://{{ _ch_node.host }}:{{ _ch_node.http_port }}/?distributed_ddl_task_timeout={{ otel_ch_ddl_timeout }}&distributed_ddl_output_mode=throw
+    method: POST
+    body: "{{ _q_sql }}"
+    url_username: "{{ _q_user | default(clickhouse_admin_user) }}"
+    url_password: "{{ _q_password | default(clickhouse_admin_password) }}"
+    force_basic_auth: true
+    validate_certs: "{{ clickhouse_http_validate_certs }}"
+    return_content: true
+    timeout: "{{ otel_ch_ddl_timeout | int + 30 }}"
+    status_code: 200
+  register: _q
+  changed_when: _q_changed | default(_q_sql is match('\s*(CREATE|ALTER|GRANT|DROP|INSERT|DELETE|REVOKE)', ignorecase=true))
+  no_log: "{{ _q_no_log | default(false) }}"

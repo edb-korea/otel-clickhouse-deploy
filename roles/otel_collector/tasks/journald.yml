@@ -1,0 +1,41 @@
+---
+# The journald receiver reads otel_journald_directory. RHEL keeps the journal in
+# /run/log/journal (volatile) unless /var/log/journal exists.
+
+- name: Make the journal persistent
+  when: otel_journald_persistent | bool and otel_journald_directory == '/var/log/journal'
+  block:
+    - name: Create /var/log/journal
+      ansible.builtin.file:
+        path: /var/log/journal
+        state: directory
+        owner: root
+        group: systemd-journal
+        mode: "2755"
+      register: _otel_journal_dir
+
+    - name: Apply the journal tmpfiles rules  # noqa: no-handler
+      ansible.builtin.command:
+        argv: [systemd-tmpfiles, --create, --prefix, /var/log/journal]
+      when: _otel_journal_dir.changed
+      changed_when: true
+
+    # moves the volatile journal to /var/log/journal, journald keeps running
+    - name: Flush the journal to disk  # noqa: no-handler
+      ansible.builtin.command:
+        argv: [journalctl, --flush]
+      when: _otel_journal_dir.changed
+      changed_when: true
+
+- name: Check the journal directory
+  ansible.builtin.stat:
+    path: "{{ otel_journald_directory }}"
+  register: _otel_journal_stat
+
+- name: Fail when the journal directory is missing
+  ansible.builtin.assert:
+    that: _otel_journal_stat.stat.exists and _otel_journal_stat.stat.isdir
+    fail_msg: >-
+      {{ otel_journald_directory }} does not exist on {{ inventory_hostname }}.
+      Set otel_journald_persistent: true or otel_journald_directory: /run/log/journal
+    quiet: true

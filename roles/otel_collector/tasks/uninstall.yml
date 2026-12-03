@@ -1,0 +1,25 @@
+---
+
+- name: Stop and disable otelcol-contrib
+  ansible.builtin.systemd:
+    name: "{{ otelcol_service }}"
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Remove the package
+  ansible.builtin.dnf:
+    name: otelcol-contrib
+    state: absent
+
+- name: Remove the configuration
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/{{ otelcol_service }}.service.d"
+    - "{{ otelcol_config_dir }}"
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true

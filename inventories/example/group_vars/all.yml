@@ -1,0 +1,57 @@
+---
+# ---------------------------------------------------------------------------
+# ClickHouse target (no load balancer)
+# ---------------------------------------------------------------------------
+
+# Name of the cluster in <remote_servers> (SELECT DISTINCT cluster FROM system.clusters)
+clickhouse_cluster_name: "ch_ring"
+
+# Every ClickHouse server instance the collectors may write to.
+# The collectors get all of them in one DSN and switch to the next one when an
+# instance is down; the Distributed tables route each row to its shard, so any
+# instance accepts writes for the whole cluster.
+#   host       address reachable from the collectors (and from the controller)
+#   tcp_port   native port used by the collectors          (default 9000)
+#   http_port  HTTP port used by Ansible for the DDL       (default 8123)
+#
+# Example: ring of 3 hosts x 2 instances = 3 shards x 2 replicas
+clickhouse_nodes:
+  - { host: 10.0.0.21, tcp_port: 9000, http_port: 8123 }
+  - { host: 10.0.0.21, tcp_port: 9001, http_port: 8124 }
+  - { host: 10.0.0.22, tcp_port: 9000, http_port: 8123 }
+  - { host: 10.0.0.22, tcp_port: 9001, http_port: 8124 }
+  - { host: 10.0.0.23, tcp_port: 9000, http_port: 8123 }
+  - { host: 10.0.0.23, tcp_port: 9001, http_port: 8124 }
+# Example: 1 shard x 3 replicas
+# clickhouse_nodes:
+#   - { host: ch-node1 }
+#   - { host: ch-node2 }
+#   - { host: ch-node3 }
+
+# Passwords: keep them in Ansible Vault, e.g. group_vars/vault.yml
+#   ansible-vault create inventories/<env>/group_vars/vault.yml
+#     vault_clickhouse_admin_password: ...
+#     vault_otel_ch_writer_password: ...
+
+# Account used by Ansible to run the DDL (needs access_management, e.g. `default`)
+clickhouse_admin_user: "default"
+clickhouse_admin_password: "{{ vault_clickhouse_admin_password }}"
+
+# Account used by the collectors (INSERT + SHOW COLUMNS on the otel database only)
+otel_ch_writer_user: "otel_writer"
+otel_ch_writer_password: "{{ vault_otel_ch_writer_password }}"
+
+# ---------------------------------------------------------------------------
+# Schema (see roles/otel_clickhouse_schema/defaults/main.yml for all options)
+# ---------------------------------------------------------------------------
+otel_ch_database: "otel"
+# auto: Distributed tables when the cluster has more than one shard
+otel_ch_layout: "auto"
+otel_ch_ttl_days: 30
+
+# ---------------------------------------------------------------------------
+# Collector (see roles/otel_collector/defaults/main.yml for all options)
+# ---------------------------------------------------------------------------
+otelcol_version: "0.166.0"
+otel_collection_interval: "30s"
+otel_service_name: "host-monitor"

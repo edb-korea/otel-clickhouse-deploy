@@ -1,0 +1,15 @@
+---
+# Drop the otel database and the writer account on the whole cluster.
+
+- name: Select a reachable ClickHouse node
+  ansible.builtin.include_tasks: find-node.yml
+
+- name: Drop the database
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: "DROP DATABASE IF EXISTS `{{ otel_ch_database }}` ON CLUSTER '{{ clickhouse_cluster_name }}' SYNC"
+
+- name: Drop the writer account
+  ansible.builtin.include_tasks: query.yml
+  vars:
+    _q_sql: "DROP USER IF EXISTS `{{ otel_ch_writer_user }}` ON CLUSTER '{{ clickhouse_cluster_name }}'"

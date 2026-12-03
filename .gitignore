@@ -1,0 +1,6 @@
+# downloaded otelcol-contrib packages
+.cache/
+# local inventories with real addresses / passwords: keep them out of git
+inventories/*
+!inventories/example/
+*.retry

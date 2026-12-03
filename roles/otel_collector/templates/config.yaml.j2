@@ -1,0 +1,163 @@
+# {{ ansible_managed }}
+# otelcol-contrib {{ otelcol_version }}: host metrics + logs -> ClickHouse (no load balancer)
+{% set _dsn_params = dict(otel_ch_dsn_params) %}
+{% if otel_ch_tls | bool %}
+{%   set _ = _dsn_params.update({'secure': 'true'}) %}
+{%   if otel_ch_tls_insecure_skip_verify | bool %}{% set _ = _dsn_params.update({'skip_verify': 'true'}) %}{% endif %}
+{% endif %}
+{% set _log_receivers = (['journald'] if otel_journald_enabled | bool else []) + (['filelog'] if otel_filelog_include | length > 0 else []) %}
+
+receivers:
+  hostmetrics:
+    collection_interval: {{ otel_collection_interval }}
+    scrapers:
+{% for s in otel_hostmetrics_scrapers %}
+{%   set _extra = otel_hostmetrics_optional_metrics.get(s, []) %}
+{%   set _fs_exclude = s == 'filesystem' and otel_filesystem_exclude_fs_types | length > 0 %}
+{%   if _extra | length > 0 or _fs_exclude %}
+      {{ s }}:
+{%     if _fs_exclude %}
+        exclude_fs_types:
+          fs_types: {{ otel_filesystem_exclude_fs_types | to_json }}
+          match_type: strict
+{%     endif %}
+{%     if _extra | length > 0 %}
+        metrics:
+{%       for m in _extra %}
+          {{ m }}:
+            enabled: true
+{%       endfor %}
+{%     endif %}
+{%   else %}
+      {{ s }}: {}
+{%   endif %}
+{% endfor %}
+{% if otel_journald_enabled | bool %}
+
+  journald:
+    directory: {{ otel_journald_directory }}
+    priority: {{ otel_journald_priority }}
+    start_at: end
+{%   if otel_journald_units | length > 0 %}
+    units: {{ otel_journald_units | to_json }}
+{%   endif %}
+{%   if otel_journald_parse | bool %}
+    # The journal entry arrives as a map in the body: keep the message as the
+    # body, the priority as the severity and the useful fields as attributes
+    operators:
+      - type: severity_parser
+        parse_from: body.PRIORITY
+        if: 'body.PRIORITY != nil'
+        # SeverityText = WARN / INFO ... instead of the raw priority number
+        overwrite_text: true
+        mapping:
+          fatal: ["0", "1", "2"]
+          error: "3"
+          warn: "4"
+          info: ["5", "6"]
+          debug: "7"
+{%     for field, attr in otel_journald_attributes.items() %}
+      - type: move
+        from: body.{{ field }}
+        to: attributes["{{ attr }}"]
+        if: 'body.{{ field }} != nil'
+{%     endfor %}
+      - type: move
+        from: body.MESSAGE
+        to: body
+        if: 'body.MESSAGE != nil'
+{%   endif %}
+{% endif %}
+{% if otel_filelog_include | length > 0 %}
+
+  filelog:
+    include: {{ otel_filelog_include | to_json }}
+{%   if otel_filelog_exclude | length > 0 %}
+    exclude: {{ otel_filelog_exclude | to_json }}
+{%   endif %}
+    start_at: end
+    include_file_path: true
+{% endif %}
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: {{ otel_memory_limit_mib }}
+    spike_limit_mib: {{ otel_memory_spike_limit_mib }}
+
+  resourcedetection:
+    detectors: [system]
+    system:
+      hostname_sources: [os]
+
+  resource:
+    attributes:
+      - key: service.name
+        value: {{ otel_service_name | to_json }}
+        action: upsert
+{% for k, v in otel_resource_attributes.items() %}
+      - key: {{ k | to_json }}
+        value: {{ v | string | to_json }}
+        action: upsert
+{% endfor %}
+
+exporters:
+  clickhouse:
+    # Every ClickHouse instance, no load balancer: the driver opens its
+    # connections over all of them and skips the ones that are down. Every
+    # instance has the same tables; with several shards they are Distributed
+    # tables that route each row to its shard.
+    endpoint: "tcp://{{ clickhouse_nodes | map(attribute='host') | zip(clickhouse_nodes | map(attribute='tcp_port', default=clickhouse_default_tcp_port)) | map('join', ':') | join(',') }}?{{ _dsn_params | urlencode }}"
+    database: {{ otel_ch_database | to_json }}
+    username: {{ otel_ch_writer_user | to_json }}
+    password: ${env:CLICKHOUSE_PASSWORD}
+{% if otel_ch_tls | bool and otel_ch_tls_ca_file | length > 0 %}
+    tls:
+      ca_file: {{ otel_ch_tls_ca_file | to_json }}
+{% endif %}
+    compress: {{ otel_ch_compress }}
+    async_insert: {{ otel_exporter_async_insert | bool | lower }}
+    # the tables are created by Ansible (roles/otel_clickhouse_schema)
+    create_schema: false
+    logs_table_name: {{ otel_ch_logs_table | to_json }}
+    metrics_tables:
+{% for type, name in otel_ch_metrics_tables.items() %}
+      {{ type }}:
+        name: {{ name | to_json }}
+{% endfor %}
+    timeout: {{ otel_exporter_timeout }}
+    # the exporter batches by itself: no `batch` processor in the pipelines
+    sending_queue:
+      enabled: true
+      num_consumers: {{ otel_exporter_num_consumers }}
+      queue_size: {{ otel_exporter_queue_size }}
+      batch:
+        sizer: items
+        min_size: {{ otel_exporter_batch_min_size }}
+        flush_timeout: {{ otel_exporter_batch_flush_timeout }}
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: {{ otel_exporter_retry_max_elapsed_time }}
+
+service:
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: {{ otel_telemetry_metrics_port }}
+  pipelines:
+    metrics:
+      receivers: [hostmetrics]
+      processors: [memory_limiter, resourcedetection, resource]
+      exporters: [clickhouse]
+{% if _log_receivers | length > 0 %}
+    logs:
+      receivers: {{ _log_receivers | to_json }}
+      processors: [memory_limiter, resourcedetection, resource]
+      exporters: [clickhouse]
+{% endif %}
