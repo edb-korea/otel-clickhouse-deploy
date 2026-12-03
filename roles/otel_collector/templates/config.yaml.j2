@@ -5,6 +5,12 @@
 {%   set _ = _dsn_params.update({'secure': 'true'}) %}
 {%   if otel_ch_tls_insecure_skip_verify | bool %}{% set _ = _dsn_params.update({'skip_verify': 'true'}) %}{% endif %}
 {% endif %}
+{% set _nodes = clickhouse_nodes %}
+{% if otel_ch_endpoint_rotate | bool and inventory_hostname in groups.get('otel_collectors', []) %}
+{#   spread the start points evenly: collector i of C starts at node i*N/C #}
+{%   set _i = (groups['otel_collectors'].index(inventory_hostname) * (clickhouse_nodes | length)) // (groups['otel_collectors'] | length) %}
+{%   set _nodes = clickhouse_nodes[_i:] + clickhouse_nodes[:_i] %}
+{% endif %}
 {% set _log_receivers = (['journald'] if otel_journald_enabled | bool else []) + (['filelog'] if otel_filelog_include | length > 0 else []) %}
 
 receivers:
@@ -103,11 +109,16 @@ processors:
 
 exporters:
   clickhouse:
-    # Every ClickHouse instance, no load balancer: the driver opens its
-    # connections over all of them and skips the ones that are down. Every
-    # instance has the same tables; with several shards they are Distributed
-    # tables that route each row to its shard.
-    endpoint: "tcp://{{ clickhouse_nodes | map(attribute='host') | zip(clickhouse_nodes | map(attribute='tcp_port', default=clickhouse_default_tcp_port)) | map('join', ':') | join(',') }}?{{ _dsn_params | urlencode }}"
+    # Every ClickHouse instance, no load balancer. Every instance has the same
+    # tables (Distributed ones route each row to its shard), so any of them
+    # accepts the inserts.
+{% if otel_ch_endpoint_rotate | bool %}
+    # in_order: this collector writes to the first node of the list (its own
+    # rotation) and moves on to the next one when that node is down.
+{% else %}
+    # round_robin: new connections go to the next node of the list.
+{% endif %}
+    endpoint: "tcp://{{ _nodes | map(attribute='host') | zip(_nodes | map(attribute='tcp_port', default=clickhouse_default_tcp_port)) | map('join', ':') | join(',') }}?{{ _dsn_params | urlencode }}"
     database: {{ otel_ch_database | to_json }}
     username: {{ otel_ch_writer_user | to_json }}
     password: ${env:CLICKHOUSE_PASSWORD}

@@ -34,11 +34,17 @@ otel_ch_metrics_tables:
   exponential_histogram: "otel_metrics_exponential_histogram"
   summary: "otel_metrics_summary"
 
-# Connection options of the DSN. round_robin spreads the connections of the
-# collectors over all clickhouse_nodes; an unreachable node is skipped.
+# No load balancer: every collector gets all clickhouse_nodes in its DSN.
+# With otel_ch_endpoint_rotate, the list is rotated by the position of the host
+# in otel_collectors (start points spread evenly: collector i of C starts at node i*N/C)
+# and in_order makes each collector use its first reachable node: the inserts
+# are spread over all instances, and a collector moves on to the next node of
+# its list when its node is down. (round_robin only applies when a connection
+# is opened; the pool reuses its connections, so the load stays on a few nodes.)
+otel_ch_endpoint_rotate: true
 otel_ch_dsn_params:
   dial_timeout: "10s"
-  connection_open_strategy: "round_robin"
+  connection_open_strategy: "{{ 'in_order' if otel_ch_endpoint_rotate | bool else 'round_robin' }}"
 otel_ch_compress: "lz4"
 # TLS (secure native port, usually 9440): set otel_ch_tls to true
 otel_ch_tls: false

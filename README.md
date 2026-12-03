@@ -14,12 +14,16 @@
    ├─ hostmetrics (cpu/mem/disk/fs/net/...)            otel_logs, otel_metrics_*        <- Distributed
    ├─ journald    (systemd 저널)                         └─ rand() 로 샤드 선택
    └─ clickhouse exporter ── tcp://n1:9000,n2:9000,...      otel_logs_local, otel_metrics_*_local
-        (LB 없음, round_robin + 장애 노드 자동 skip)          <- ReplicatedMergeTree (샤드 내 복제)
+        (LB 없음, collector별 시작 노드 + 장애 시 다음 노드)  <- ReplicatedMergeTree (샤드 내 복제)
 ```
 
-- **LB 없음**: 각 collector의 DSN에 ClickHouse 인스턴스를 전부 나열합니다
-  (`tcp://h1:9000,h1:9001,h2:9000,...?connection_open_strategy=round_robin`).
-  드라이버가 연결을 인스턴스에 고르게 분산하고, 다운된 인스턴스는 건너뜁니다.
+- **LB 없음**: 각 collector의 DSN에 ClickHouse 인스턴스를 전부 나열하되, collector마다 목록을 **회전**시키고
+  `connection_open_strategy=in_order` 를 씁니다.
+  - collector i (전체 C대)는 인스턴스 `i*N/C` 번째부터 시작 → 적재 부하가 인스턴스에 고르게 분산
+    (예: collector 3대, 인스턴스 6개 → 각각 node1:9000 / node2:9000 / node3:9000)
+  - 시작 인스턴스가 응답하지 않으면 목록의 다음 인스턴스로 연결 (장애 조치 순서가 결정적)
+  - `round_robin` 은 연결을 새로 열 때만 분산되고 커넥션 풀이 연결을 재사용하므로 실제로는 소수 인스턴스에
+    몰립니다(검증 환경에서 6개 중 2개). 그래서 기본값을 회전 + `in_order` 로 했습니다 (`otel_ch_endpoint_rotate`).
 - **샤딩 + 복제**: 클러스터가 2샤드 이상이면 (자동 감지)
   - `<table>_local`: `ReplicatedMergeTree` — 샤드 안의 레플리카끼리 Keeper로 복제
   - `<table>`: `Distributed(cluster, otel, <table>_local, rand())` — 모든 인스턴스에 존재
@@ -148,6 +152,7 @@ ansible-playbook -i inventories/prod/hosts.yml site.yml --tags collector --limit
 | `otel_filelog_include` | `[]` | 추가로 수집할 로그 파일 glob (예: `/var/log/clickhouse-server/*.log`) |
 | `otel_collector_extra_groups` | `[]` | 위 파일을 읽기 위한 보조 그룹 (예: `[clickhouse]`) |
 | `otel_resource_attributes` | `{}` | 모든 레코드에 붙일 속성 (예: `deployment.environment.name: prod`) |
+| `otel_ch_endpoint_rotate` | `true` | collector별로 endpoint 목록 회전 + `in_order` (`false`: 같은 목록 + `round_robin`) |
 | `otel_ch_tls` | `false` | native TLS 포트(9440 등) 사용 시 `true` |
 
 ### 4.4 오프라인 컨트롤러
@@ -215,14 +220,17 @@ curl -s localhost:8888/metrics | grep -E 'otelcol_exporter_(sent|send_failed)_(m
 
 ## 6. 장애 시 동작
 
-- ClickHouse 인스턴스 하나가 내려가도 collector는 DSN의 다른 인스턴스로 연결해 계속 적재합니다.
+- collector의 시작 인스턴스가 내려가면 목록의 다음 인스턴스로 연결해 계속 적재합니다.
   Distributed 테이블은 `internal_replication=true` 이므로 해당 샤드의 살아있는 레플리카로 보내고,
   내려갔던 레플리카는 재기동 후 Keeper를 통해 자동으로 따라잡습니다.
+- 복구된 인스턴스로는 연결이 다시 맺어질 때 돌아갑니다 (커넥션 수명 만료 또는 collector 재시작).
 - 모든 인스턴스가 응답하지 않으면 exporter가 `retry_on_failure` (최대 `otel_exporter_retry_max_elapsed_time`, 기본 300s)
   동안 메모리 큐(`otel_exporter_queue_size`)에 보관하며 재시도합니다.
 
-> 검증 환경(3서버 ring, 3샤드 x 2레플리카, 6인스턴스)에서 `clickhouse-server` 하나를 90초간 중지했을 때
-> 3대 collector 모두 30초 주기의 데이터를 누락 없이 적재했고, 재기동 후 레플리카 행 수가 일치했습니다.
+> 검증 환경(3서버 ring, 3샤드 x 2레플리카, 6인스턴스, collector 3대):
+> - 평상시: collector 3대가 각각 sdw1:9000 / sdw2:9000 / sdw3:9000 으로만 INSERT (인스턴스별 9~11회 / 3분)
+> - sdw2:9000 을 100초간 중지: 해당 collector가 목록의 다음인 sdw2:9001 로 전환, 다른 collector는 영향 없음,
+>   3대 모두 30초 주기 데이터 누락 없음(drop 0), 재기동 후 같은 샤드의 레플리카 행 수 일치
 
 ## 7. 제거
 
